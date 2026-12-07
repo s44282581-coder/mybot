@@ -20,32 +20,51 @@ dp = Dispatcher()
 FLOOD_WINDOW = 10
 FLOOD_MAX = 5
 MEDIA_WINDOW = 30
-MEDIA_MAX_SAME = 3  # 4-й одинаковый стикер = мут
-MEDIA_MAX_TOTAL = 5 # 6-й любой стикер = мут
+MEDIA_MAX_SAME = 3
+MEDIA_MAX_TOTAL = 5
 
 # --- СПИСКИ СЛОВ ---
 BAD_WORDS_PORN = ["порно", "порн", "секс", "интим", "xxx", "18+", "onlyfans", "эрот", "голый", "голая"]
 BAD_WORDS_SPAM = ["заработ", "крипт", "инвест", "казино", "ставк", "1xbet", "1win", "промокод", "реклама"]
 BAD_WORDS_INSULT = ["дурак", "идиот", "тупой", "лох", "чмо", "дебил"]
-BAD_WORDS_MAT = ["нахуй", "хуй", "пизда", "блядь", "сука", "ебать", "долбоеб", "залупа"]
+
+# Огромный список матов (безопасный, чтобы не банить за обычные слова)
+BAD_WORDS_MAT = [
+    "хуй", "хуя", "хую", "хуе", "хуи", "хуйн", "хуё", "хуяк", "нахуй", "нахуя", "похуй", 
+    "пизд", "пизда", "пизды", "пизде", "пизду", "пиздой", "пиздец", "распиздяй", 
+    "блядь", "бляди", "блядск", "блядство", "блядун", "ебать", "ебал", 
+    "ебу", "ебет", "ебут", "ебан", "ебн", "ебыр", "ебарь", "долбоеб", "долбоёб", "заебал", 
+    "заебали", "уебок", "уёбок", "уебище", "уёбище", "сука", "суки", "суке", "суку", 
+    "сучка", "сучки", "сучара", "пидор", "пидар", "пидорас", "пидарас", "педик", 
+    "мудак", "мудаки", "мудила", "мудло", "залупа", "залуп", "манда", "мандавошка", 
+    "шлюха", "шлюхи", "шлюх", "хуйня", "хуйню", "наебал", "наебать", "наебу", 
+    "разъеб", "разъебу", "отъебись", "отъебу", "въебал", "въебу", 
+    "проебал", "проебу", "уебал", "уебу", "доебал", "доебу", "сучонок", 
+    "гандон", "гондон", "хуеплет", "хуесос", "пиздюк", "пиздюлина", "пиздобрат", 
+    "пизданутый", "пизданутая", "охуел", "охуела", "охуеть", "охуенный", "охуенная", 
+    "нихуя", "похуист", "похуистка", "хуев", "хуева", "хуево", "хуевый", "хуевая", 
+    "ебанутый", "ебанутая", "ебануться", "заебатый", "заебатая", "пидорский", 
+    "пидорская", "мудоха", "мудохать", "мудозвон", "залупинец", "залупный", 
+    "пизденыш", "пиздёж", "пиздеть", "пиздишь", "пиздит", "охуительно", "хуёво", "хуёвый"
+]
 
 # --- БАЗА ДАННЫХ ---
 conn = sqlite3.connect("mod.db", check_same_thread=False)
 cur = conn.cursor()
-# Таблица всех нарушений
 cur.execute("""CREATE TABLE IF NOT EXISTS violations (
     user_id INTEGER, chat_id INTEGER, reason TEXT, ts INTEGER)""")
-# Таблица всех ссылок
 cur.execute("""CREATE TABLE IF NOT EXISTS links (
     user_id INTEGER, chat_id INTEGER, url TEXT, ts INTEGER)""")
+cur.execute("""CREATE TABLE IF NOT EXISTS logs (
+    user_id INTEGER, username TEXT, chat_id INTEGER, text TEXT, reason TEXT, ts INTEGER)""")
 conn.commit()
 
-# --- ПАМЯТЬ ДЛЯ АНТИФЛУДА ---
+# --- ПАМЯТЬ ---
 flood_history = defaultdict(deque)
 media_history = defaultdict(deque)
 admin_cache = {}
 
-# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+# --- ФУНКЦИИ ---
 def normalize(text):
     if not text: return ""
     t = unicodedata.normalize("NFKC", text.lower())
@@ -68,15 +87,20 @@ async def is_admin(chat_id, user_id):
     return res
 
 def log_violation(user_id, chat_id, reason):
-    """Сохраняет нарушение в базу"""
     cur.execute("INSERT INTO violations VALUES (?,?,?,?)", (user_id, chat_id, reason, int(time.time())))
     conn.commit()
 
-async def apply_punishment(chat_id, user, action, duration, reason, message, msgs_to_delete=None):
-    # Логируем нарушение в базу
-    log_violation(user.id, chat_id, reason)
+def log_suspicious(user, chat_id, text, reason):
+    username = f"@{user.username}" if user.username else user.full_name
+    cur.execute("INSERT INTO logs VALUES (?,?,?,?,?,?)", 
+                (user.id, username, chat_id, text, reason, int(time.time())))
+    conn.commit()
 
-    # Удаление сообщений
+async def apply_punishment(chat_id, user, action, duration, reason, message, msgs_to_delete=None, text=""):
+    log_violation(user.id, chat_id, reason)
+    if text:
+        log_suspicious(user, chat_id, text, reason)
+
     if msgs_to_delete:
         for msg_id in msgs_to_delete:
             try: await bot.delete_message(chat_id, msg_id)
@@ -134,6 +158,25 @@ async def show_links(message: Message):
         text += f"• {url}\n  (от {user_id}, {dt})\n"
     await message.answer(text, parse_mode="HTML")
 
+@dp.message(Command("logs"))
+async def show_logs(message: Message):
+    if not await is_admin(message.chat.id, message.from_user.id):
+        return
+    cur.execute("SELECT username, text, reason, ts FROM logs WHERE chat_id=? ORDER BY ts DESC LIMIT 10", (message.chat.id,))
+    rows = cur.fetchall()
+    if not rows:
+        await message.answer("Журнал подозрительных сообщений пуст.")
+        return
+    
+    text = "🕵️ <b>Журнал подозрительных сообщений:</b>\n\n"
+    for username, msg_text, reason, ts in rows:
+        dt = datetime.fromtimestamp(ts).strftime('%d.%m %H:%M')
+        short_text = msg_text[:50] + "..." if len(msg_text) > 50 else msg_text
+        text += f"• <b>{dt}</b> | {username}\n"
+        text += f"  Текст: <i>{short_text}</i>\n"
+        text += f"  Причина: {reason}\n\n"
+    await message.answer(text, parse_mode="HTML")
+
 @dp.message(Command("stats"))
 async def stats(message: Message):
     if not await is_admin(message.chat.id, message.from_user.id):
@@ -161,37 +204,44 @@ async def moderate(message: Message):
     text = message.text or message.caption or ""
     norm_text = normalize(text)
     
-    # --- 1. УДАЛЕНИЕ И СБОР ВСЕХ ССЫЛОК ---
+    # --- НОВАЯ ПРОВЕРКА: Если это реплай на админа, разрешаем мат и ссылки ---
+    is_reply_to_admin = False
+    if message.reply_to_message and message.reply_to_message.from_user:
+        is_reply_to_admin = await is_admin(message.chat.id, message.reply_to_message.from_user.id)
+
+    # --- 1. СБОР ССЫЛОК И УДАЛЕНИЕ ---
     urls = re.findall(r"(https?://\S+|t\.me/\S+)", text, re.I)
     if urls:
         now_ts = int(time.time())
         for u in urls:
-            # Сохраняем в базу ссылок
             cur.execute("INSERT INTO links VALUES (?,?,?,?)", (user.id, message.chat.id, u, now_ts))
         conn.commit()
-        # СРАЗУ УДАЛЯЕМ сообщение со ссылкой и наказываем
-        await apply_punishment(message.chat.id, user, "mute", 120, "отправка ссылок", message)
-        return
+        
+        # Если это не ответ админу, тогда удаляем и наказываем
+        if not is_reply_to_admin:
+            await apply_punishment(message.chat.id, user, "mute", 120, "отправка ссылок", message, text=text)
+            return
 
     # --- 2. ОСКОРБЛЕНИЯ ---
     if any(w in norm_text for w in BAD_WORDS_INSULT):
-        await apply_punishment(message.chat.id, user, "mute", 30, "оскорбления", message)
+        await apply_punishment(message.chat.id, user, "mute", 30, "оскорбления", message, text=text)
         return
         
     # --- 3. 18+ ---
     if any(w in norm_text for w in BAD_WORDS_PORN):
-        await apply_punishment(message.chat.id, user, "ban", None, "18+ контент", message)
+        await apply_punishment(message.chat.id, user, "ban", None, "18+ контент", message, text=text)
         return
 
     # --- 4. РЕКЛАМА ---
     if any(w in norm_text for w in BAD_WORDS_SPAM):
-        await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message)
+        await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message, text=text)
         return
 
-    # --- 5. МАТ ---
-    if any(w in norm_text for w in BAD_WORDS_MAT):
-        await apply_punishment(message.chat.id, user, "mute", 15, "мат", message)
-        return
+    # --- 5. МАТ (Проверяем, только если это НЕ ответ админу) ---
+    if not is_reply_to_admin:
+        if any(w in norm_text for w in BAD_WORDS_MAT):
+            await apply_punishment(message.chat.id, user, "mute", 15, "мат", message, text=text)
+            return
 
     # --- 6. АНТИФЛУД ---
     now = time.time()
@@ -202,7 +252,7 @@ async def moderate(message: Message):
     if len(dq) > FLOOD_MAX:
         msg_ids = [x[1] for x in dq]
         dq.clear()
-        await apply_punishment(message.chat.id, user, "mute", 60, "спам (флуд)", message, msgs_to_delete=msg_ids)
+        await apply_punishment(message.chat.id, user, "mute", 60, "спам (флуд)", message, msgs_to_delete=msg_ids, text=text)
         return
 
     # --- 7. СПАМ МЕДИА ---
@@ -220,7 +270,7 @@ async def moderate(message: Message):
         if ids.count(media_id) > MEDIA_MAX_SAME or len(ids) > MEDIA_MAX_TOTAL:
             msg_ids = [x[2] for x in mdq]
             mdq.clear()
-            await apply_punishment(message.chat.id, user, "mute", 60, "спам медиа", message, msgs_to_delete=msg_ids)
+            await apply_punishment(message.chat.id, user, "mute", 60, "спам медиа", message, msgs_to_delete=msg_ids, text=text)
             return
 
 async def main():
