@@ -509,3 +509,312 @@ async def punish(chat_id, user, action, duration, reason, message, msgs=None, so
         if action == "mute":
             until = datetime.now() + timedelta(minutes=duration)
             await bot.restrict_chat_member
+try: await bot.delete_message(chat_id, mid)
+            except Exception: pass
+    else:
+        try: await message.delete()
+        except Exception: pass
+
+    try:
+        if action == "mute":
+            until = datetime.now() + timedelta(minutes=duration)
+            await bot.restrict_chat_member(chat_id, user.id,
+                ChatPermissions(can_send_messages=False), until_date=until)
+            await bot.send_message(chat_id,
+                f"🔇 {user.mention_html()} замучен на {duration} мин.\nПричина: {reason}",
+                parse_mode="HTML")
+        elif action == "ban":
+            await bot.ban_chat_member(chat_id, user.id)
+            await bot.send_message(chat_id,
+                f"🚫 {user.mention_html()} забанен.\nПричина: {reason}",
+                parse_mode="HTML")
+    except Exception as e:
+        print(f"[PUNISH] {e}")
+
+    if LOG_CHANNEL_ID:
+        try:
+            log_text = (
+                f"{'🔇' if action=='mute' else '🚫'} <b>{uname}</b>"
+                f"{f' на {duration} мин' if action=='mute' else ''}\n"
+                f"<b>Чат:</b> <code>{chat_id}</code>\n"
+                f"<b>Причина:</b> {reason}\n"
+                f"<b>Источник:</b> {source}\n"
+                f"<b>Текст:</b> <i>{(text[:300]+'...') if len(text)>300 else text or '(медиа)'}</i>"
+            )
+            await bot.send_message(LOG_CHANNEL_ID, log_text, parse_mode="HTML")
+        except Exception as e:
+            print(f"[LOG] {e}")
+
+# ================= АДМИНЫ =================
+async def is_admin(chat_id, user_id):
+    key = (chat_id, user_id); now = time.time()
+    if key in admin_cache and now - admin_cache[key][1] < 300:
+        return admin_cache[key][0]
+    try:
+        m = await bot.get_chat_member(chat_id, user_id)
+        r = m.status in ("administrator","creator")
+    except Exception: r = False
+    admin_cache[key] = (r, now)
+    return r
+
+# ================= АПЕЛЛЯЦИЯ =================
+@dp.message(Command("appeal"))
+async def cmd_appeal(message: Message):
+    if message.chat.type not in ("group","supergroup"): return
+    user = message.from_user
+    chat_id = message.chat.id
+    c = conn.cursor()
+    c.execute("SELECT text, reason, ts FROM logs WHERE user_id=? AND chat_id=? ORDER BY ts DESC LIMIT 1",
+              (user.id, chat_id))
+    row = c.fetchone()
+    if not row: return await message.reply("Нет активных наказаний.")
+    text, reason, ts = row
+    if time.time() - ts > 86400: return await message.reply("Апелляция только в течение суток.")
+    verdict = await llm_judge(text or "(медиа)", get_context_str(chat_id),
+                              get_reply_chain(message), user.full_name,
+                              get_trust(user.id, chat_id))
+    if verdict and not verdict["violation"]:
+        try:
+            await bot.restrict_chat_member(chat_id, user.id, ChatPermissions(can_send_messages=True))
+            await bot.unban_chat_member(chat_id, user.id)
+        except Exception: pass
+        if text:
+            h = hashlib.md5(text.encode()).hexdigest()
+            c.execute("INSERT OR REPLACE INTO feedback VALUES (?,?,?,?)", (h, 0, int(time.time()), "appeal"))
+            conn.commit()
+        bump_trust(user.id, chat_id, +2)
+        await message.reply(f"✅ Апелляция одобрена: {verdict['reason']}")
+    else:
+        await message.reply(f"❌ Отклонена: {verdict['reason'] if verdict else 'нет вердикта'}")
+
+# ================= ГЛАВНЫЙ ОБРАБОТЧИК =================
+@dp.message(F.chat.type.in_({"group","supergroup"}))
+async def moderate(message: Message):
+    if not message.from_user or message.from_user.is_bot: return
+    if await is_admin(message.chat.id, message.from_user.id): return
+
+    user = message.from_user
+    text = message.text or message.caption or ""
+    chat = message.chat.id
+    key = (chat, user.id)
+
+    ctx = get_context_str(chat)
+    reply_chain = get_reply_chain(message)
+    push_context(chat, user, text)
+    trust = get_trust(user.id, chat)
+    now = time.time()
+
+    # 1. Флуд
+    dq = flood_history[key]
+    while dq and now - dq[0][0] > FLOOD_WINDOW: dq.popleft()
+    dq.append((now, message.message_id))
+    if len(dq) > FLOOD_MAX:
+        ids = [x[1] for x in dq]; dq.clear()
+        return await punish(chat, user, "mute", 60, "флуд", message, msgs=ids, source="rule")
+
+    # 2. Флейм
+    log_flame(chat, user.id, message.message_id)
+    is_flame, flame_users = check_flame(chat)
+    if is_flame and user.id in flame_users and trust < TRUST_PROTECT:
+        c = conn.cursor()
+        c.execute("SELECT user_id FROM pending WHERE chat_id=? AND reason LIKE 'флейм%'", (chat,))
+        already = {r[0] for r in c.fetchall()}
+        if user.id not in already:
+            return await punish(chat, user, "mute", 30, "флейм (ссора)", message, source="flame")
+
+    # 3. Мнения
+    rule_hit = None
+    ml_hit = None
+    llm_verdict = None
+
+    if text.strip():
+        if re.search(r"(https?://\S+|t\.me/\S+)", text, re.I):
+            rule_hit = "ссылка"
+        elif re.search(r"(?<!\d)(?:\+7|8)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}(?!\d)", text):
+            rule_hit = "телефон"
+        elif re.search(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)", text):
+            rule_hit = "карта"
+
+    has_media = bool(message.photo or message.video_note or message.animation or message.sticker)
+    if has_media:
+        ok, r = await analyze_media(message)
+        if ok:
+            caption_low = (text or "").lower()
+            safe = any(w in caption_low for w in CONTEXT_SAFE)
+            if "реклама на изображении" in r and safe:
+                pass
+            else:
+                action = "ban" if "18+" in r else "mute"
+                if action == "mute" and trust >= TRUST_PROTECT:
+                    register_good(user.id, chat); return
+                return await punish(chat, user, action,
+                                    None if action=="ban" else 120, r, message, source="ai_media")
+
+    spam_prob = 0.0
+    if text.strip():
+        tox = classify_toxicity(text)
+        spam_prob = predict_spam(text)
+        if tox["threat"] > 0.7:
+            ml_hit = f"угрозы ({tox['threat']:.2f})"
+        elif tox["insult"] > 0.85 or tox["toxic"] > 0.9:
+            ml_hit = f"токсичность ({max(tox['insult'],tox['toxic']):.2f})"
+        elif tox["obscene"] > 0.92:
+            ml_hit = f"мат ({tox['obscene']:.2f})"
+        elif spam_prob > 0.85:
+            ml_hit = f"спам ({spam_prob:.2f})"
+        if USE_LLM and (ml_hit or 0.35 < tox["toxic"] < 0.9 or 0.35 < spam_prob < 0.9):
+            llm_verdict = await llm_judge(text, ctx, reply_chain, user.full_name, trust)
+
+    # 4. Консенсус
+    is_violation, reason, severity = consensus_decision(rule_hit, ml_hit, llm_verdict)
+
+    if rule_hit and rule_hit in ("телефон", "карта"):
+        return await punish(chat, user, "ban", None, f"слив ЛД: {rule_hit}", message, source="consensus")
+    if rule_hit == "ссылка":
+        return await punish(chat, user, "mute", 120, "ссылка", message, source="consensus")
+    if ml_hit and "угроз" in ml_hit:
+        return await punish(chat, user, "mute", 120, ml_hit, message, source="consensus")
+
+    if is_violation:
+        dur = {"low":15,"medium":60,"high":180}.get(severity, 30)
+        return await punish(chat, user, "mute", dur, reason, message, source="consensus")
+
+    # 5. Спам медиа
+    mid = None
+    if message.sticker: mid = f"s:{message.sticker.file_unique_id}"
+    elif message.animation: mid = f"a:{message.animation.file_unique_id}"
+    elif message.photo: mid = f"p:{message.photo[-1].file_unique_id}"
+    if mid:
+        mdq = media_history[key]
+        while mdq and now - mdq[0][0] > 30: mdq.popleft()
+        mdq.append((now, mid, message.message_id))
+        ids = [x[1] for x in mdq]
+        if ids.count(mid) > 3 or len(ids) > 5:
+            msg_ids = [x[2] for x in mdq]; mdq.clear()
+            return await punish(chat, user, "mute", 60, "спам медиа", message, msgs=msg_ids, source="rule")
+
+    register_good(user.id, chat)
+    if text.strip() and len(text) > 10:
+        h = hashlib.md5(text.encode()).hexdigest()
+        c = conn.cursor()
+        c.execute("INSERT OR IGNORE INTO unpunished VALUES (?,?,?)", (h, text[:500], int(time.time())))
+        conn.commit()
+
+# ================= КОМАНДЫ =================
+@dp.message(Command("start"))
+async def start(m: Message):
+    mode = "DRY-RUN" if DRY_RUN else "LIVE"
+    await m.answer(f"Модератор v5.1 ({mode}). /appeal — оспорить.")
+
+@dp.message(Command("rules"))
+async def rules(m: Message):
+    await m.answer(
+        "🗓 <b>Правила</b>\n\n"
+        "1. Без оскорблений — мут 30 мин\n2. Без 18+ — бан\n"
+        "3. Без рекламы/спама — мут 2 ч\n4. Без флуда — мут 1 ч\n"
+        "5. Без угроз — мут 2 ч\n6. Без флейма — мут 30 мин\n\n"
+        "Оспорить: /appeal (24ч)", parse_mode="HTML")
+
+@dp.message(Command("ban"))
+async def cmd_ban(m: Message):
+    if not await is_admin(m.chat.id, m.from_user.id): return
+    if not m.reply_to_message: return await m.reply("Ответь на сообщение.")
+    await punish(m.chat.id, m.reply_to_message.from_user, "ban", None, "ручной бан", m.reply_to_message, source="admin")
+
+@dp.message(Command("mute"))
+async def cmd_mute(m: Message):
+    if not await is_admin(m.chat.id, m.from_user.id): return
+    if not m.reply_to_message: return await m.reply("Ответь на сообщение.")
+    await punish(m.chat.id, m.reply_to_message.from_user, "mute", 60, "ручной мут", m.reply_to_message, source="admin")
+
+@dp.message(Command("unmute"))
+async def cmd_unmute(m: Message):
+    if not await is_admin(m.chat.id, m.from_user.id): return
+    if not m.reply_to_message: return
+    try:
+        await bot.restrict_chat_member(m.chat.id, m.reply_to_message.from_user.id, ChatPermissions(can_send_messages=True))
+        await m.reply("🔊 Размучен.")
+    except Exception as e: await m.reply(f"Ошибка: {e}")
+
+@dp.message(Command("stats"))
+async def cmd_stats(m: Message):
+    if not await is_admin(m.chat.id, m.from_user.id): return
+    c = conn.cursor()
+    week_ago = int(time.time()) - 7*86400
+    c.execute("SELECT source, COUNT(*) FROM logs WHERE chat_id=? AND ts>? GROUP BY source", (m.chat.id, week_ago))
+    by = dict(c.fetchall())
+    c.execute("SELECT COUNT(*) FROM unpunished WHERE ts>?", (week_ago,))
+    unp = c.fetchone()[0]
+    mode = "🧪 DRY-RUN" if DRY_RUN else "🔴 LIVE"
+    out = f"📊 <b>Статистика за неделю</b> ({mode})\n\n"
+    for k, v in by.items(): out += f"• {k}: {v}\n"
+    out += f"\nАвто-негативы: {unp}"
+    await m.answer(out, parse_mode="HTML")
+
+@dp.message(Command("trust"))
+async def cmd_trust(m: Message):
+    if not m.reply_to_message: return
+    u = m.reply_to_message.from_user
+    await m.reply(f"Trust {u.full_name}: {get_trust(u.id, m.chat.id):.1f}")
+
+# ================= ФОНОВЫЕ =================
+async def daily_train():
+    while True:
+        await asyncio.sleep(86400)
+        try: train_spam_model()
+        except Exception as e: print(f"[TRAIN] {e}")
+
+async def cleanup_loop():
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            c = conn.cursor()
+            cutoff = int(time.time()) - 90*86400
+            c.execute("DELETE FROM logs WHERE ts < ?", (cutoff,))
+            c.execute("DELETE FROM violations WHERE ts < ?", (cutoff,))
+            c.execute("DELETE FROM decisions WHERE ts < ?", (cutoff,))
+            c.execute("DELETE FROM flame WHERE ts < ?", (int(time.time()) - 600,))
+            c.execute("DELETE FROM unpunished WHERE ts < ?", (int(time.time()) - 3*86400,))
+            conn.commit()
+            chat_context.clear()
+            admin_cache.clear()
+            print("[CLEANUP] Готово")
+        except Exception as e:
+            print(f"[CLEANUP] {e}")
+
+async def weekly_report():
+    while True:
+        now = datetime.now()
+        days = (7 - now.weekday()) % 7
+        next_run = (now + timedelta(days=days)).replace(hour=9, minute=0, second=0, microsecond=0)
+        if next_run <= now: next_run += timedelta(days=7)
+        await asyncio.sleep((next_run - now).total_seconds())
+        try:
+            c = conn.cursor()
+            week_ago = int(time.time()) - 7*86400
+            c.execute("SELECT source, COUNT(*) FROM logs WHERE ts>? GROUP BY source", (week_ago,))
+            by = dict(c.fetchall())
+            total = sum(by.values())
+            c.execute("SELECT COUNT(*) FROM unpunished WHERE ts>?", (week_ago,))
+            unp = c.fetchone()[0]
+            text = f"📊 <b>Отчёт за неделю</b>\n\nНаказаний: {total}\n"
+            for k, v in by.items(): text += f"  • {k}: {v}\n"
+            text += f"\nАвто-негативы: {unp}"
+            if LOG_CHANNEL_ID:
+                await bot.send_message(LOG_CHANNEL_ID, text, parse_mode="HTML")
+        except Exception as e:
+            print(f"[WEEKLY] {e}")
+
+# ================= СТАРТ =================
+async def main():
+    init_db()
+    init_models()
+    asyncio.create_task(daily_train())
+    asyncio.create_task(cleanup_loop())
+    asyncio.create_task(weekly_report())
+    mode = "DRY-RUN (ничего не удаляет)" if DRY_RUN else "LIVE"
+    print(f"Модератор v5.1 [{mode}] запущен")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
