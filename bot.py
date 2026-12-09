@@ -23,7 +23,7 @@ MEDIA_WINDOW = 30
 MEDIA_MAX_SAME = 3
 MEDIA_MAX_TOTAL = 5
 
-# --- МАТЫ (НОВОЕ ПРАВИЛО) ---
+# --- МАТЫ (УМНЫЙ СЧЕТЧИК) ---
 MAT_WINDOW = 300  # 5 минут
 MAT_MAX = 3       # больше 3 матов = мут
 
@@ -32,15 +32,16 @@ BAD_WORDS_PORN = ["порно", "порн", "секс", "интим", "xxx", "18
 BAD_WORDS_SPAM = ["заработ", "крипт", "инвест", "казино", "ставк", "1xbet", "1win", "промокод", "реклама"]
 BAD_WORDS_INSULT = ["дурак", "идиот", "тупой", "лох", "чмо", "дебил"]
 
-# Огромный список матов
+# Список матов (основные корни)
 BAD_WORDS_MAT = [
     "хуй", "хуя", "хую", "хуе", "хуи", "хуйн", "хуё", "хуяк", "нахуй", "нахуя", "похуй", "хуеплет", "хуесос", "хуев", "хуева", "хуево", "хуевый", "хуевая", "хуйня", "хуйню", "нихуя", "охуел", "охуела", "охуеть", "охуенный", "охуенная", "похуист", "похуистка", "охуительно", "хуёво", "хуёвый",
     "пизд", "пизда", "пизды", "пизде", "пизду", "пиздой", "пиздец", "распиздяй", "пиздюк", "пиздюлина", "пиздобрат", "пизданутый", "пизданутая", "пизденыш", "пиздёж", "пиздеть", "пиздишь", "пиздит",
     "ебать", "ебал", "ебу", "ебет", "ебут", "ебан", "ебн", "ебыр", "ебарь", "еблан", "ебланище", "долбоеб", "долбоёб", "заебал", "заебали", "уебок", "уёбок", "уебище", "уёбище", "наебал", "наебать", "наебу", "разъеб", "разъебу", "отъебись", "отъебу", "въебал", "въебу", "проебал", "проебу", "уебал", "уебу", "доебал", "доебу", "ебанутый", "ебанутая", "ебануться", "заебатый", "заебатая",
     "блядь", "бляди", "блядск", "блядство", "блядун", "блядина", "блядюга", "выблядок",
-    "сука", "суки", "суке", "суку", "сучка", "сучки", "сучара", "сучонок", "пидор", "пидар", "пидорас", "пидарас", "педик", "пидорский", "пидорская", "мудак", "мудаки", "мудила", "мудло", "мудоха", "мудохать", "мудозвон", "залупа", "залуп", "залупинец", "залупный", "манда", "мандавошка", "шлюха", "шлюхи", "шлюх", "гандо", "гондон"
+    "сука", "суки", "суке", "суку", "сучка", "сучки", "сучара", "сучонок", "пидор", "пидар", "пидорас", "пидарас", "педик", "пидорский", "пидорская", "мудак", "мудаки", "мудила", "мудло", "мудоха", "мудохать", "мудозвон", "залупа", "залуп", "залупинец", "залупный", "манда", "мандавошка", "шлюха", "шлюхи", "шлюх", "гандон", "гондон"
 ]
 
+# Белый список (чтобы не банить за обычные слова)
 WHITELIST = ["мебель", "мебельный", "бляха", "хутор", "хуторской", "гребля", "ебель"]
 
 PHONE_PATTERN = re.compile(r'(?<!\d)(?:\+7|8)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}(?!\d)')
@@ -91,6 +92,7 @@ def log_suspicious(user, chat_id, text, reason):
     conn.commit()
 
 async def apply_punishment(chat_id, user, action, duration, reason, message, msgs_to_delete=None, text=""):
+    # Записываем только реальные наказания в БД
     log_violation(user.id, chat_id, reason)
     if text: log_suspicious(user, chat_id, text, reason)
     
@@ -162,7 +164,7 @@ async def cmd_clear(message: Message):
 # --- ОБЫЧНЫЕ КОМАНДЫ ---
 @dp.message(Command("start"))
 async def start(message: Message):
-    await message.answer("Привет! Я модератор 1.3. Добавь меня в группу и дай права администратора.")
+    await message.answer("Привет! Я умный модератор 1.4. Добавь меня в группу и дай права администратора.")
 
 @dp.message(Command("rules"))
 async def rules(message: Message):
@@ -216,11 +218,13 @@ async def moderate(message: Message):
     if message.reply_to_message and message.reply_to_message.from_user:
         is_reply_to_admin = await is_admin(message.chat.id, message.reply_to_message.from_user.id)
 
+    # 4. Проверка на личные данные (телефоны/карты)
     if PHONE_PATTERN.search(text) or CARD_PATTERN.search(text):
         if not is_reply_to_admin:
             await apply_punishment(message.chat.id, user, "mute", 30, "слив личных данных", message, text=text)
             return
 
+    # 5. Проверка ссылок
     urls = re.findall(r"(https?://\S+|t\.me/\S+)", text, re.I)
     if urls:
         now_ts = int(time.time())
@@ -231,34 +235,42 @@ async def moderate(message: Message):
             await apply_punishment(message.chat.id, user, "mute", 120, "отправка ссылок", message, text=text)
             return
 
+    # 6. Умная проверка на слова
     if any(w in norm_text for w in WHITELIST):
-        pass
+        pass # Пропускаем проверку, если это слово из белого списка
     else:
-        if any(w in norm_text for w in BAD_WORDS_INSULT):
+        # Ищем оскорбления
+        if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_INSULT):
             await apply_punishment(message.chat.id, user, "mute", 30, "оскорбления", message, text=text); return
-        if any(w in norm_text for w in BAD_WORDS_PORN):
+        
+        # Ищем порно
+        if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_PORN):
             await apply_punishment(message.chat.id, user, "ban", None, "18+ контент", message, text=text); return
-        if any(w in norm_text for w in BAD_WORDS_SPAM):
+        
+        # Ищем рекламу (УМНЫЙ ПОИСК ПО ЦЕЛЫМ СЛОВАМ)
+        is_ad = False
+        for w in BAD_WORDS_SPAM:
+            if re.search(rf'\b{w}', norm_text): # Ищем начало слова (ставк -> ставки, ставок)
+                is_ad = True
+                break
+        if is_ad:
             await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message, text=text); return
         
-        # --- НОВАЯ ЛОГИКА ДЛЯ МАТОВ ---
+        # Умный счетчик матов
         if not is_reply_to_admin:
-            # Проверяем, есть ли мат в тексте
-            has_mat = any(w in norm_text for w in BAD_WORDS_MAT)
+            # Ищем маты (по началу слова, чтобы поймать все формы)
+            has_mat = any(re.search(rf'\b{w}', norm_text) for w in BAD_WORDS_MAT)
             if has_mat:
                 now = time.time()
                 mdq = mat_history[user.id]
-                # Чистим старые записи (старше 5 минут)
                 while mdq and now - mdq[0] > MAT_WINDOW: mdq.popleft()
-                # Добавляем новое нарушение
                 mdq.append(now)
-                
-                # Если матов больше разрешенного лимита (3)
                 if len(mdq) > MAT_MAX:
-                    mdq.clear() # Сбрасываем счетчик после наказания
+                    mdq.clear() # Сбрасываем счетчик
                     await apply_punishment(message.chat.id, user, "mute", 15, "превышение лимита матов", message, text=text)
                     return
 
+    # 7. Антифлуд
     now = time.time()
     dq = flood_history[user.id]
     while dq and now - dq[0][0] > FLOOD_WINDOW: dq.popleft()
@@ -267,6 +279,7 @@ async def moderate(message: Message):
         msg_ids = [x[1] for x in dq]; dq.clear()
         await apply_punishment(message.chat.id, user, "mute", 60, "спам (флуд)", message, msgs_to_delete=msg_ids, text=text); return
 
+    # 8. Спам медиа
     media_id = None
     if message.sticker: media_id = f"s:{message.sticker.file_unique_id}"
     elif message.animation: media_id = f"a:{message.animation.file_unique_id}"
@@ -282,7 +295,7 @@ async def moderate(message: Message):
             await apply_punishment(message.chat.id, user, "mute", 60, "спам медиа", message, msgs_to_delete=msg_ids, text=text); return
 
 async def main():
-    print("Бот-модератор v1.3 запущен!")
+    print("Бот-модератор v1.4 запущен!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
