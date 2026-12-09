@@ -23,6 +23,10 @@ MEDIA_WINDOW = 30
 MEDIA_MAX_SAME = 3
 MEDIA_MAX_TOTAL = 5
 
+# --- МАТЫ (НОВОЕ ПРАВИЛО) ---
+MAT_WINDOW = 300  # 5 минут
+MAT_MAX = 3       # больше 3 матов = мут
+
 # --- СПИСКИ СЛОВ ---
 BAD_WORDS_PORN = ["порно", "порн", "секс", "интим", "xxx", "18+", "onlyfans", "эрот", "голый", "голая"]
 BAD_WORDS_SPAM = ["заработ", "крипт", "инвест", "казино", "ставк", "1xbet", "1win", "промокод", "реклама"]
@@ -34,7 +38,7 @@ BAD_WORDS_MAT = [
     "пизд", "пизда", "пизды", "пизде", "пизду", "пиздой", "пиздец", "распиздяй", "пиздюк", "пиздюлина", "пиздобрат", "пизданутый", "пизданутая", "пизденыш", "пиздёж", "пиздеть", "пиздишь", "пиздит",
     "ебать", "ебал", "ебу", "ебет", "ебут", "ебан", "ебн", "ебыр", "ебарь", "еблан", "ебланище", "долбоеб", "долбоёб", "заебал", "заебали", "уебок", "уёбок", "уебище", "уёбище", "наебал", "наебать", "наебу", "разъеб", "разъебу", "отъебись", "отъебу", "въебал", "въебу", "проебал", "проебу", "уебал", "уебу", "доебал", "доебу", "ебанутый", "ебанутая", "ебануться", "заебатый", "заебатая",
     "блядь", "бляди", "блядск", "блядство", "блядун", "блядина", "блядюга", "выблядок",
-    "сука", "суки", "суке", "суку", "сучка", "сучки", "сучара", "сучонок", "пидор", "пидар", "пидорас", "пидарас", "педик", "пидорский", "пидорская", "мудак", "мудаки", "мудила", "мудло", "мудоха", "мудохать", "мудозвон", "залупа", "залуп", "залупинец", "залупный", "манда", "мандавошка", "шлюха", "шлюхи", "шлюх", "гандон", "гондон"
+    "сука", "суки", "суке", "суку", "сучка", "сучки", "сучара", "сучонок", "пидор", "пидар", "пидорас", "пидарас", "педик", "пидорский", "пидорская", "мудак", "мудаки", "мудила", "мудло", "мудоха", "мудохать", "мудозвон", "залупа", "залуп", "залупинец", "залупный", "манда", "мандавошка", "шлюха", "шлюхи", "шлюх", "гандо", "гондон"
 ]
 
 WHITELIST = ["мебель", "мебельный", "бляха", "хутор", "хуторской", "гребля", "ебель"]
@@ -53,6 +57,7 @@ conn.commit()
 # --- ПАМЯТЬ ---
 flood_history = defaultdict(deque)
 media_history = defaultdict(deque)
+mat_history = defaultdict(deque) # Для подсчета матов
 admin_cache = {}
 
 # --- ФУНКЦИИ ---
@@ -157,7 +162,7 @@ async def cmd_clear(message: Message):
 # --- ОБЫЧНЫЕ КОМАНДЫ ---
 @dp.message(Command("start"))
 async def start(message: Message):
-    await message.answer("Привет! Я модератор 1.2. Добавь меня в группу и дай права администратора.")
+    await message.answer("Привет! Я модератор 1.3. Добавь меня в группу и дай права администратора.")
 
 @dp.message(Command("rules"))
 async def rules(message: Message):
@@ -170,7 +175,7 @@ async def rules(message: Message):
         "5 - без спама, больше 5 чего либо мут 1 час, далее варн\n"
         "6 - слив чьих-то данных; бан навсегда\n"
         "7 - дезинформация и запутывание других людей; варн\n"
-        "8 - слишком много мата; мут 15 минут"
+        "8 - маты можно, но в меру, не больше 3 за 5 минут; мут 15 минут"
     )
     await message.answer(text, parse_mode="HTML")
 
@@ -193,8 +198,15 @@ async def show_logs(message: Message):
 # --- ГЛАВНЫЙ ОБРАБОТЧИК ---
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def moderate(message: Message):
-    if not message.from_user or message.from_user.is_bot: return
-    if await is_admin(message.chat.id, message.from_user.id): return
+    # 1. Игнорируем посты каналов (автоматические пересылки)
+    if message.is_automatic_forward or message.sender_chat:
+        return
+    # 2. Игнорируем ботов
+    if not message.from_user or message.from_user.is_bot: 
+        return
+    # 3. Игнорируем админов
+    if await is_admin(message.chat.id, message.from_user.id): 
+        return
 
     user = message.from_user
     text = message.text or message.caption or ""
@@ -228,9 +240,24 @@ async def moderate(message: Message):
             await apply_punishment(message.chat.id, user, "ban", None, "18+ контент", message, text=text); return
         if any(w in norm_text for w in BAD_WORDS_SPAM):
             await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message, text=text); return
+        
+        # --- НОВАЯ ЛОГИКА ДЛЯ МАТОВ ---
         if not is_reply_to_admin:
-            if any(w in norm_text for w in BAD_WORDS_MAT):
-                await apply_punishment(message.chat.id, user, "mute", 15, "мат", message, text=text); return
+            # Проверяем, есть ли мат в тексте
+            has_mat = any(w in norm_text for w in BAD_WORDS_MAT)
+            if has_mat:
+                now = time.time()
+                mdq = mat_history[user.id]
+                # Чистим старые записи (старше 5 минут)
+                while mdq and now - mdq[0] > MAT_WINDOW: mdq.popleft()
+                # Добавляем новое нарушение
+                mdq.append(now)
+                
+                # Если матов больше разрешенного лимита (3)
+                if len(mdq) > MAT_MAX:
+                    mdq.clear() # Сбрасываем счетчик после наказания
+                    await apply_punishment(message.chat.id, user, "mute", 15, "превышение лимита матов", message, text=text)
+                    return
 
     now = time.time()
     dq = flood_history[user.id]
@@ -255,7 +282,7 @@ async def moderate(message: Message):
             await apply_punishment(message.chat.id, user, "mute", 60, "спам медиа", message, msgs_to_delete=msg_ids, text=text); return
 
 async def main():
-    print("Бот-модератор v1.2 запущен!")
+    print("Бот-модератор v1.3 запущен!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
