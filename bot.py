@@ -41,7 +41,6 @@ BAD_WORDS_MAT = [
     "сука", "суки", "суке", "суку", "сучка", "сучки", "сучара", "сучонок", "пидор", "пидар", "пидорас", "пидарас", "педик", "пидорский", "пидорская", "мудак", "мудаки", "мудила", "мудло", "мудоха", "мудохать", "мудозвон", "залупа", "залуп", "залупинец", "залупный", "манда", "мандавошка", "шлюха", "шлюхи", "шлюх", "гандон", "гондон"
 ]
 
-# Белый список (чтобы не банить за обычные слова)
 WHITELIST = ["мебель", "мебельный", "бляха", "хутор", "хуторской", "гребля", "ебель"]
 
 PHONE_PATTERN = re.compile(r'(?<!\d)(?:\+7|8)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}(?!\d)')
@@ -58,7 +57,7 @@ conn.commit()
 # --- ПАМЯТЬ ---
 flood_history = defaultdict(deque)
 media_history = defaultdict(deque)
-mat_history = defaultdict(deque) # Для подсчета матов
+mat_history = defaultdict(deque) 
 admin_cache = {}
 
 # --- ФУНКЦИИ ---
@@ -92,7 +91,6 @@ def log_suspicious(user, chat_id, text, reason):
     conn.commit()
 
 async def apply_punishment(chat_id, user, action, duration, reason, message, msgs_to_delete=None, text=""):
-    # Записываем только реальные наказания в БД
     log_violation(user.id, chat_id, reason)
     if text: log_suspicious(user, chat_id, text, reason)
     
@@ -161,10 +159,78 @@ async def cmd_clear(message: Message):
     except:
         await message.reply("⚠️ Используй: /clear 20 (где 20 - число сообщений)")
 
+@dp.message(Command("stats"))
+async def stats(message: Message):
+    if not await is_admin(message.chat.id, message.from_user.id): return
+    cur.execute("SELECT reason, COUNT(*) FROM violations WHERE chat_id=? GROUP BY reason ORDER BY COUNT(*) DESC", (message.chat.id,))
+    rows = cur.fetchall()
+    if not rows:
+        await message.answer("📊 Нарушений пока нет.")
+        return
+    
+    text = "📊 <b>Статистика нарушений:</b>\n\n"
+    for reason, count in rows:
+        text += f"• {reason}: {count} раз\n"
+    await message.answer(text, parse_mode="HTML")
+
+@dp.message(Command("links"))
+async def show_links(message: Message):
+    if not await is_admin(message.chat.id, message.from_user.id): return
+    cur.execute("SELECT url, user_id, ts FROM links WHERE chat_id=? ORDER BY ts DESC LIMIT 5", (message.chat.id,))
+    rows = cur.fetchall()
+    if not rows:
+        await message.answer("База ссылок пуста.")
+        return
+    
+    text = "🔗 <b>Последние 5 ссылок:</b>\n\n"
+    for url, user_id, ts in rows:
+        dt = datetime.fromtimestamp(ts).strftime('%d.%m %H:%M')
+        text += f"• {url}\n  (от {user_id}, {dt})\n"
+    await message.answer(text, parse_mode="HTML")
+
+@dp.message(Command("logs"))
+async def show_logs(message: Message):
+    if not await is_admin(message.chat.id, message.from_user.id): return
+    cur.execute("SELECT username, text, reason, ts FROM logs WHERE chat_id=? ORDER BY ts DESC LIMIT 10", (message.chat.id,))
+    rows = cur.fetchall()
+    if not rows:
+        await message.answer("Журнал пуст.")
+        return
+    
+    text = "🕵️ <b>Журнал подозрительных сообщений:</b>\n\n"
+    for username, msg_text, reason, ts in rows:
+        dt = datetime.fromtimestamp(ts).strftime('%d.%m %H:%M')
+        short_text = msg_text[:50] + "..." if len(msg_text) > 50 else msg_text
+        text += f"• <b>{dt}</b> | {username}\n  Текст: <i>{short_text}</i>\n  Причина: {reason}\n\n"
+    await message.answer(text, parse_mode="HTML")
+
 # --- ОБЫЧНЫЕ КОМАНДЫ ---
 @dp.message(Command("start"))
 async def start(message: Message):
-    await message.answer("Привет! Я умный модератор 1.4. Добавь меня в группу и дай права администратора.")
+    await message.answer("Привет! Я умный модератор 1.5. Добавь меня в группу и дай права администратора.")
+
+@dp.message(Command("help"))
+async def help_cmd(message: Message):
+    text = (
+        "🤖 <b>Помощь по боту:</b>\n\n"
+        "🔹 /rules — посмотреть правила чата\n"
+        "🔹 /appeal — подать апелляцию на бан\n"
+        "🔹 /stats — статистика нарушений (для админов)\n"
+        "🔹 /links — последние ссылки (для админов)\n"
+        "🔹 /logs — журнал подозрительных сообщений (для админов)\n\n"
+        "⚙️ <b>Автоматическая защита:</b>\n"
+        "Бот сам удаляет мат, рекламу, спам и ссылки."
+    )
+    await message.answer(text, parse_mode="HTML")
+
+@dp.message(Command("appeal"))
+async def cmd_appeal(message: Message):
+    text = (
+        "⚖️ <b>Апелляция на наказание</b>\n\n"
+        "Если вы считаете, что получили мут или бан несправедливо, напишите создателю бота.\n\n"
+        "👤 <b>Создатель:</b> <a href='tg://openmessage?user_id=7204226085'>Написать создателю</a>"
+    )
+    await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
 
 @dp.message(Command("rules"))
 async def rules(message: Message):
@@ -185,32 +251,13 @@ async def rules(message: Message):
     )
     await message.answer(text, parse_mode="HTML")
 
-@dp.message(Command("logs"))
-async def show_logs(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    cur.execute("SELECT username, text, reason, ts FROM logs WHERE chat_id=? ORDER BY ts DESC LIMIT 10", (message.chat.id,))
-    rows = cur.fetchall()
-    if not rows:
-        await message.answer("Журнал пуст.")
-        return
-    
-    text = "🕵️ <b>Журнал подозрительных сообщений:</b>\n\n"
-    for username, msg_text, reason, ts in rows:
-        dt = datetime.fromtimestamp(ts).strftime('%d.%m %H:%M')
-        short_text = msg_text[:50] + "..." if len(msg_text) > 50 else msg_text
-        text += f"• <b>{dt}</b> | {username}\n  Текст: <i>{short_text}</i>\n  Причина: {reason}\n\n"
-    await message.answer(text, parse_mode="HTML")
-
 # --- ГЛАВНЫЙ ОБРАБОТЧИК ---
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def moderate(message: Message):
-    # 1. Игнорируем посты каналов (автоматические пересылки)
     if message.is_automatic_forward or message.sender_chat:
         return
-    # 2. Игнорируем ботов
     if not message.from_user or message.from_user.is_bot: 
         return
-    # 3. Игнорируем админов
     if await is_admin(message.chat.id, message.from_user.id): 
         return
 
@@ -222,7 +269,7 @@ async def moderate(message: Message):
     if message.reply_to_message and message.reply_to_message.from_user:
         is_reply_to_admin = await is_admin(message.chat.id, message.reply_to_message.from_user.id)
 
-    # 4. Проверка на личные данные (телефоны/карты)
+    # 4. Проверка на личные данные
     if PHONE_PATTERN.search(text) or CARD_PATTERN.search(text):
         if not is_reply_to_admin:
             await apply_punishment(message.chat.id, user, "mute", 30, "слив личных данных", message, text=text)
@@ -241,28 +288,22 @@ async def moderate(message: Message):
 
     # 6. Умная проверка на слова
     if any(w in norm_text for w in WHITELIST):
-        pass # Пропускаем проверку, если это слово из белого списка
+        pass
     else:
-        # Ищем оскорбления
         if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_INSULT):
             await apply_punishment(message.chat.id, user, "mute", 30, "оскорбления", message, text=text); return
-        
-        # Ищем порно
         if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_PORN):
             await apply_punishment(message.chat.id, user, "ban", None, "18+ контент", message, text=text); return
         
-        # Ищем рекламу (УМНЫЙ ПОИСК ПО ЦЕЛЫМ СЛОВАМ)
         is_ad = False
         for w in BAD_WORDS_SPAM:
-            if re.search(rf'\b{w}', norm_text): # Ищем начало слова (ставк -> ставки, ставок)
+            if re.search(rf'\b{w}', norm_text): 
                 is_ad = True
                 break
         if is_ad:
             await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message, text=text); return
         
-        # Умный счетчик матов
         if not is_reply_to_admin:
-            # Ищем маты (по началу слова, чтобы поймать все формы)
             has_mat = any(re.search(rf'\b{w}', norm_text) for w in BAD_WORDS_MAT)
             if has_mat:
                 now = time.time()
@@ -270,7 +311,7 @@ async def moderate(message: Message):
                 while mdq and now - mdq[0] > MAT_WINDOW: mdq.popleft()
                 mdq.append(now)
                 if len(mdq) > MAT_MAX:
-                    mdq.clear() # Сбрасываем счетчик
+                    mdq.clear() 
                     await apply_punishment(message.chat.id, user, "mute", 15, "превышение лимита матов", message, text=text)
                     return
 
@@ -299,7 +340,7 @@ async def moderate(message: Message):
             await apply_punishment(message.chat.id, user, "mute", 60, "спам медиа", message, msgs_to_delete=msg_ids, text=text); return
 
 async def main():
-    print("Бот-модератор v1.4 запущен!")
+    print("Бот-модератор v1.5 запущен!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
