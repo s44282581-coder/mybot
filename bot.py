@@ -16,14 +16,15 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
-# --- НАСТРОЙКИ ЛИМИТОВ ---
-FLOOD_WINDOW = 10
-FLOOD_MAX = 5
+# --- ЖЕСТКИЕ НАСТРОЙКИ АНТИФЛУДА И СПАМА ---
+FLOOD_WINDOW = 15      # Окно в секундах
+FLOOD_MAX = 4          # Больше 4 сообщений за 15 сек = мут
+REPEAT_MAX = 2         # 2 одинаковых текста подряд = мут
 MEDIA_WINDOW = 30
-MEDIA_MAX_SAME = 3
-MEDIA_MAX_TOTAL = 5
+MEDIA_MAX_SAME = 3     # 4 одинаковых стикера/гифки = мут
+MEDIA_MAX_TOTAL = 6    # 7 разных стикеров/гифок подряд = мут
 
-# --- МАТЫ (УМНЫЙ СЧЕТЧИК) ---
+# --- МАТЫ ---
 MAT_WINDOW = 300  # 5 минут
 MAT_MAX = 3       # больше 3 матов = мут
 
@@ -32,7 +33,6 @@ BAD_WORDS_PORN = ["порно", "порн", "секс", "интим", "xxx", "18
 BAD_WORDS_SPAM = ["заработ", "крипт", "инвест", "казино", "ставк", "1xbet", "1win", "промокод", "реклама"]
 BAD_WORDS_INSULT = ["дурак", "идиот", "тупой", "лох", "чмо", "дебил"]
 
-# Список матов (основные корни)
 BAD_WORDS_MAT = [
     "хуй", "хуя", "хую", "хуе", "хуи", "хуйн", "хуё", "хуяк", "нахуй", "нахуя", "похуй", "хуеплет", "хуесос", "хуев", "хуева", "хуево", "хуевый", "хуевая", "хуйня", "хуйню", "нихуя", "охуел", "охуела", "охуеть", "охуенный", "охуенная", "похуист", "похуистка", "охуительно", "хуёво", "хуёвый",
     "пизд", "пизда", "пизды", "пизде", "пизду", "пиздой", "пиздец", "распиздяй", "пиздюк", "пиздюлина", "пиздобрат", "пизданутый", "пизданутая", "пизденыш", "пиздёж", "пиздеть", "пиздишь", "пиздит",
@@ -58,6 +58,7 @@ conn.commit()
 flood_history = defaultdict(deque)
 media_history = defaultdict(deque)
 mat_history = defaultdict(deque) 
+repeat_history = defaultdict(deque) 
 admin_cache = {}
 
 # --- ФУНКЦИИ ---
@@ -207,7 +208,7 @@ async def show_logs(message: Message):
 # --- ОБЫЧНЫЕ КОМАНДЫ ---
 @dp.message(Command("start"))
 async def start(message: Message):
-    await message.answer("Привет! Я умный модератор 1.5. Добавь меня в группу и дай права администратора.")
+    await message.answer("Привет! Я умный модератор 1.6.1. Добавь меня в группу и дай права администратора.")
 
 @dp.message(Command("help"))
 async def help_cmd(message: Message):
@@ -254,12 +255,9 @@ async def rules(message: Message):
 # --- ГЛАВНЫЙ ОБРАБОТЧИК ---
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def moderate(message: Message):
-    if message.is_automatic_forward or message.sender_chat:
-        return
-    if not message.from_user or message.from_user.is_bot: 
-        return
-    if await is_admin(message.chat.id, message.from_user.id): 
-        return
+    if message.is_automatic_forward or message.sender_chat: return
+    if not message.from_user or message.from_user.is_bot: return
+    if await is_admin(message.chat.id, message.from_user.id): return
 
     user = message.from_user
     text = message.text or message.caption or ""
@@ -269,44 +267,55 @@ async def moderate(message: Message):
     if message.reply_to_message and message.reply_to_message.from_user:
         is_reply_to_admin = await is_admin(message.chat.id, message.reply_to_message.from_user.id)
 
-    # 4. Проверка на личные данные
+    now = time.time()
+
+    # --- АНТИФЛУД ---
+    dq = flood_history[user.id]
+    while dq and now - dq[0][0] > FLOOD_WINDOW: dq.popleft()
+    dq.append((now, message.message_id))
+    
+    if len(dq) > FLOOD_MAX:
+        msg_ids = [x[1] for x in dq]
+        dq.clear()
+        await apply_punishment(message.chat.id, user, "mute", 60, "флуд", message, msgs_to_delete=msg_ids)
+        return
+
+    # --- АНТИСПАМ (ПОВТОРЫ ТЕКСТА) ---
+    if text and len(text) > 3:
+        rdq = repeat_history[user.id]
+        while rdq and now - rdq[0][0] > 60: rdq.popleft() 
+        rdq.append((now, text.lower().strip()))
+        repeats = sum(1 for _, t in rdq if t == text.lower().strip())
+        if repeats > 1: 
+            await apply_punishment(message.chat.id, user, "mute", 30, "спам (повтор текста)", message)
+            return
+
+    # --- ПРОВЕРКИ ТЕКСТА ---
     if PHONE_PATTERN.search(text) or CARD_PATTERN.search(text):
         if not is_reply_to_admin:
             await apply_punishment(message.chat.id, user, "mute", 30, "слив личных данных", message, text=text)
             return
 
-    # 5. Проверка ссылок
     urls = re.findall(r"(https?://\S+|t\.me/\S+)", text, re.I)
     if urls:
-        now_ts = int(time.time())
         for u in urls:
-            cur.execute("INSERT INTO links VALUES (?,?,?,?)", (user.id, message.chat.id, u, now_ts))
+            cur.execute("INSERT INTO links VALUES (?,?,?,?)", (user.id, message.chat.id, u, now))
         conn.commit()
         if not is_reply_to_admin:
             await apply_punishment(message.chat.id, user, "mute", 120, "отправка ссылок", message, text=text)
             return
 
-    # 6. Умная проверка на слова
-    if any(w in norm_text for w in WHITELIST):
-        pass
+    if any(w in norm_text for w in WHITELIST): pass
     else:
         if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_INSULT):
             await apply_punishment(message.chat.id, user, "mute", 30, "оскорбления", message, text=text); return
         if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_PORN):
             await apply_punishment(message.chat.id, user, "ban", None, "18+ контент", message, text=text); return
-        
-        is_ad = False
-        for w in BAD_WORDS_SPAM:
-            if re.search(rf'\b{w}', norm_text): 
-                is_ad = True
-                break
-        if is_ad:
+        if any(re.search(rf'\b{w}', norm_text) for w in BAD_WORDS_SPAM):
             await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message, text=text); return
-        
         if not is_reply_to_admin:
             has_mat = any(re.search(rf'\b{w}', norm_text) for w in BAD_WORDS_MAT)
             if has_mat:
-                now = time.time()
                 mdq = mat_history[user.id]
                 while mdq and now - mdq[0] > MAT_WINDOW: mdq.popleft()
                 mdq.append(now)
@@ -315,20 +324,11 @@ async def moderate(message: Message):
                     await apply_punishment(message.chat.id, user, "mute", 15, "превышение лимита матов", message, text=text)
                     return
 
-    # 7. Антифлуд
-    now = time.time()
-    dq = flood_history[user.id]
-    while dq and now - dq[0][0] > FLOOD_WINDOW: dq.popleft()
-    dq.append((now, message.message_id))
-    if len(dq) > FLOOD_MAX:
-        msg_ids = [x[1] for x in dq]; dq.clear()
-        await apply_punishment(message.chat.id, user, "mute", 60, "спам (флуд)", message, msgs_to_delete=msg_ids, text=text); return
-
-    # 8. Спам медиа
+    # --- СПАМ МЕДИА (ТОЛЬКО СТИКЕРЫ И ГИФКИ!) ---
     media_id = None
+    # Убрали проверку message.photo, теперь бот не трогает картинки
     if message.sticker: media_id = f"s:{message.sticker.file_unique_id}"
     elif message.animation: media_id = f"a:{message.animation.file_unique_id}"
-    elif message.photo: media_id = f"p:{message.photo[-1].file_unique_id}"
     
     if media_id:
         mdq = media_history[user.id]
@@ -336,11 +336,13 @@ async def moderate(message: Message):
         mdq.append((now, media_id, message.message_id))
         ids = [x[1] for x in mdq]
         if ids.count(media_id) > MEDIA_MAX_SAME or len(ids) > MEDIA_MAX_TOTAL:
-            msg_ids = [x[2] for x in mdq]; mdq.clear()
-            await apply_punishment(message.chat.id, user, "mute", 60, "спам медиа", message, msgs_to_delete=msg_ids, text=text); return
+            msg_ids = [x[2] for x in mdq]
+            mdq.clear()
+            await apply_punishment(message.chat.id, user, "mute", 60, "спам стикерами/гифками", message, msgs_to_delete=msg_ids)
+            return
 
 async def main():
-    print("Бот-модератор v1.5 запущен!")
+    print("Бот-модератор v1.6.1 запущен!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
