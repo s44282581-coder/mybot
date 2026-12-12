@@ -4,35 +4,38 @@ import time
 import re
 import sqlite3
 import unicodedata
+import httpx
+import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message, ChatPermissions
 
-# --- НАСТРОЙКИ БОТА ---
+# --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID")
+GIGACHAT_CLIENT_SECRET = os.getenv("GIGACHAT_CLIENT_SECRET")
+VERIFY_SSL = os.getenv("GIGACHAT_VERIFY_SSL", "false").lower() == "true"
+
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
-# --- ЖЕСТКИЕ НАСТРОЙКИ АНТИФЛУДА И СПАМА ---
-FLOOD_WINDOW = 15      # Окно в секундах
-FLOOD_MAX = 4          # Больше 4 сообщений за 15 сек = мут
-REPEAT_MAX = 2         # 2 одинаковых текста подряд = мут
+# --- ЛИМИТЫ ---
+FLOOD_WINDOW = 15      
+FLOOD_MAX = 4          
 MEDIA_WINDOW = 30
-MEDIA_MAX_SAME = 3     # 4 одинаковых стикера/гифки = мут
-MEDIA_MAX_TOTAL = 6    # 7 разных стикеров/гифок подряд = мут
-
-# --- МАТЫ ---
-MAT_WINDOW = 300  # 5 минут
-MAT_MAX = 3       # больше 3 матов = мут
+MEDIA_MAX_SAME = 3     
+MEDIA_MAX_TOTAL = 6    
+MAT_WINDOW = 300  
+MAT_MAX = 3       
 
 # --- СПИСКИ СЛОВ ---
-BAD_WORDS_PORN = ["порно", "порн", "секс", "интим", "xxx", "18+", "onlyfans", "эрот", "голый", "голая"]
+BAD_WORDS_PORN = ["порно", "порн", "xxx", "18+", "onlyfans", "эрот", "обнаж"]
 BAD_WORDS_SPAM = ["заработ", "крипт", "инвест", "казино", "ставк", "1xbet", "1win", "промокод", "реклама"]
 BAD_WORDS_INSULT = ["дурак", "идиот", "тупой", "лох", "чмо", "дебил"]
-
 BAD_WORDS_MAT = [
     "хуй", "хуя", "хую", "хуе", "хуи", "хуйн", "хуё", "хуяк", "нахуй", "нахуя", "похуй", "хуеплет", "хуесос", "хуев", "хуева", "хуево", "хуевый", "хуевая", "хуйня", "хуйню", "нихуя", "охуел", "охуела", "охуеть", "охуенный", "охуенная", "похуист", "похуистка", "охуительно", "хуёво", "хуёвый",
     "пизд", "пизда", "пизды", "пизде", "пизду", "пиздой", "пиздец", "распиздяй", "пиздюк", "пиздюлина", "пиздобрат", "пизданутый", "пизданутая", "пизденыш", "пиздёж", "пиздеть", "пиздишь", "пиздит",
@@ -40,8 +43,8 @@ BAD_WORDS_MAT = [
     "блядь", "бляди", "блядск", "блядство", "блядун", "блядина", "блядюга", "выблядок",
     "сука", "суки", "суке", "суку", "сучка", "сучки", "сучара", "сучонок", "пидор", "пидар", "пидорас", "пидарас", "педик", "пидорский", "пидорская", "мудак", "мудаки", "мудила", "мудло", "мудоха", "мудохать", "мудозвон", "залупа", "залуп", "залупинец", "залупный", "манда", "мандавошка", "шлюха", "шлюхи", "шлюх", "гандон", "гондон"
 ]
-
-WHITELIST = ["мебель", "мебельный", "бляха", "хутор", "хуторской", "гребля", "ебель"]
+WHITELIST_WORDS = ["мебель", "мебельный", "бляха", "хутор", "хуторской", "гребля", "сексология", "сексуальный"]
+SAFE_DOMAINS = ["youtube.com", "youtu.be", "github.com", "wikipedia.org", "google.com", "yandex.ru"]
 
 PHONE_PATTERN = re.compile(r'(?<!\d)(?:\+7|8)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}(?!\d)')
 CARD_PATTERN = re.compile(r'(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)')
@@ -54,12 +57,12 @@ cur.execute("""CREATE TABLE IF NOT EXISTS links (user_id INTEGER, chat_id INTEGE
 cur.execute("""CREATE TABLE IF NOT EXISTS logs (user_id INTEGER, username TEXT, chat_id INTEGER, text TEXT, reason TEXT, ts INTEGER)""")
 conn.commit()
 
-# --- ПАМЯТЬ ---
 flood_history = defaultdict(deque)
 media_history = defaultdict(deque)
 mat_history = defaultdict(deque) 
 repeat_history = defaultdict(deque) 
 admin_cache = {}
+giga_token = {"token": None, "expires": 0}
 
 # --- ФУНКЦИИ ---
 def normalize(text):
@@ -70,6 +73,70 @@ def normalize(text):
     t = re.sub(r"(?<=\w)[\s\-_.*+](?=\w)", "", t)
     return re.sub(r"[^\w\s@./]", "", t)
 
+def smart_search(text, bad_words):
+    if any(w in text for w in WHITELIST_WORDS): return False 
+    for w in bad_words:
+        if re.search(rf'(?<![а-яА-ЯёЁa-zA-Z]){re.escape(w)}', text): return True
+    return False
+
+# --- GIGACHAT API ---
+async def get_giga_token():
+    if giga_token["token"] and time.time() < giga_token["expires"] - 60:
+        return giga_token["token"]
+    url = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+        "RqUID": str(uuid.uuid4()),
+        "Authorization": f"Basic {GIGACHAT_CLIENT_SECRET}"
+    }
+    payload = {"scope": "GIGACHAT_API_PERS"}
+    try:
+        async with httpx.AsyncClient(verify=VERIFY_SSL, timeout=15) as client:
+            r = await client.post(url, headers=headers, data=payload)
+            if r.status_code == 200:
+                data = r.json()
+                giga_token["token"] = data["access_token"]
+                giga_token["expires"] = time.time() + 1800
+                return giga_token["token"]
+    except Exception as e:
+        print(f"GigaChat Auth Error: {e}")
+    return None
+
+async def check_ai(text):
+    if not GIGACHAT_CLIENT_ID or not GIGACHAT_CLIENT_SECRET: return False, ""
+    token = await get_giga_token()
+    if not token: return False, ""
+    
+    prompt = f"""Ты модератор Telegram-чата. Определи, нарушает ли сообщение правила.
+ПРАВИЛА: 1. Мат, оскорбления - нельзя. 2. Реклама, спам - нельзя. 3. 18+ - нельзя. 4. Обычные шутки - можно.
+Сообщение: "{text}"
+Ответь ТОЛЬКО JSON: {{"violation": true/false, "reason": "причина"}}"""
+    
+    url = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    payload = {
+        "model": "GigaChat",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1
+    }
+    
+    try:
+        async with httpx.AsyncClient(verify=VERIFY_SSL, timeout=15) as client:
+            r = await client.post(url, headers=headers, json=payload)
+            if r.status_code == 200:
+                raw_text = r.json()["choices"][0]["message"]["content"]
+                match = re.search(r'\{.*\}', raw_text, re.DOTALL)
+                if match:
+                    import json
+                    data = json.loads(match.group(0))
+                    if data.get("violation"):
+                        return True, f"AI: {data.get('reason')}"
+    except Exception as e:
+        print(f"GigaChat AI Error: {e}")
+    return False, ""
+
+# --- ОСТАЛЬНЫЕ ФУНКЦИИ ---
 async def is_admin(chat_id, user_id):
     key = (chat_id, user_id)
     now = time.time()
@@ -94,7 +161,6 @@ def log_suspicious(user, chat_id, text, reason):
 async def apply_punishment(chat_id, user, action, duration, reason, message, msgs_to_delete=None, text=""):
     log_violation(user.id, chat_id, reason)
     if text: log_suspicious(user, chat_id, text, reason)
-    
     if msgs_to_delete:
         for msg_id in msgs_to_delete:
             try: await bot.delete_message(chat_id, msg_id)
@@ -102,7 +168,6 @@ async def apply_punishment(chat_id, user, action, duration, reason, message, msg
     else:
         try: await message.delete()
         except: pass
-    
     try:
         if action == "mute":
             until = datetime.now() + timedelta(minutes=duration)
@@ -110,147 +175,34 @@ async def apply_punishment(chat_id, user, action, duration, reason, message, msg
             await bot.send_message(chat_id, f"🔇 {user.mention_html()} замучен на {duration} мин.\nПричина: {reason}", parse_mode="HTML")
         elif action == "ban":
             await bot.ban_chat_member(chat_id, user.id)
-            await bot.send_message(chat_id, f"🚫 {user.mention_html()} забанен навсегда.\nПричина: {reason}", parse_mode="HTML")
-    except Exception as e: print(f"Ошибка наказания: {e}")
+            await bot.send_message(chat_id, f"🚫 {user.mention_html()} забанен.\nПричина: {reason}", parse_mode="HTML")
+    except Exception as e: print(f"Ошибка: {e}")
 
-# --- КОМАНДЫ ДЛЯ АДМИНОВ ---
-@dp.message(Command("ban"))
-async def cmd_ban(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    if not message.reply_to_message:
-        await message.reply("⚠️ Ответь на сообщение нарушителя командой /ban")
-        return
-    user = message.reply_to_message.from_user
-    await apply_punishment(message.chat.id, user, "ban", None, "Ручной бан от админа", message.reply_to_message)
-
-@dp.message(Command("mute"))
-async def cmd_mute(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    if not message.reply_to_message:
-        await message.reply("⚠️ Ответь на сообщение нарушителя командой /mute")
-        return
-    user = message.reply_to_message.from_user
-    await apply_punishment(message.chat.id, user, "mute", 60, "Ручной мут от админа (1 час)", message.reply_to_message)
-
-@dp.message(Command("unmute"))
-async def cmd_unmute(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    if not message.reply_to_message: return
-    user = message.reply_to_message.from_user
-    try:
-        await bot.restrict_chat_member(message.chat.id, user.id, ChatPermissions(can_send_messages=True))
-        await message.reply(f"🔊 {user.mention_html()} размучен.", parse_mode="HTML")
-    except Exception as e:
-        await message.reply(f"Ошибка: {e}")
-
-@dp.message(Command("clear"))
-async def cmd_clear(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    try:
-        count = int(message.text.split()[1])
-        if count > 100: count = 100
-        await message.delete()
-        deleted = 0
-        for i in range(1, count + 1):
-            try:
-                await bot.delete_message(message.chat.id, message.message_id - i)
-                deleted += 1
-            except: pass
-        await bot.send_message(message.chat.id, f"🧹 Удалено {deleted} сообщений.")
-    except:
-        await message.reply("⚠️ Используй: /clear 20 (где 20 - число сообщений)")
-
-@dp.message(Command("stats"))
-async def stats(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    cur.execute("SELECT reason, COUNT(*) FROM violations WHERE chat_id=? GROUP BY reason ORDER BY COUNT(*) DESC", (message.chat.id,))
-    rows = cur.fetchall()
-    if not rows:
-        await message.answer("📊 Нарушений пока нет.")
-        return
-    
-    text = "📊 <b>Статистика нарушений:</b>\n\n"
-    for reason, count in rows:
-        text += f"• {reason}: {count} раз\n"
-    await message.answer(text, parse_mode="HTML")
-
-@dp.message(Command("links"))
-async def show_links(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    cur.execute("SELECT url, user_id, ts FROM links WHERE chat_id=? ORDER BY ts DESC LIMIT 5", (message.chat.id,))
-    rows = cur.fetchall()
-    if not rows:
-        await message.answer("База ссылок пуста.")
-        return
-    
-    text = "🔗 <b>Последние 5 ссылок:</b>\n\n"
-    for url, user_id, ts in rows:
-        dt = datetime.fromtimestamp(ts).strftime('%d.%m %H:%M')
-        text += f"• {url}\n  (от {user_id}, {dt})\n"
-    await message.answer(text, parse_mode="HTML")
-
-@dp.message(Command("logs"))
-async def show_logs(message: Message):
-    if not await is_admin(message.chat.id, message.from_user.id): return
-    cur.execute("SELECT username, text, reason, ts FROM logs WHERE chat_id=? ORDER BY ts DESC LIMIT 10", (message.chat.id,))
-    rows = cur.fetchall()
-    if not rows:
-        await message.answer("Журнал пуст.")
-        return
-    
-    text = "🕵️ <b>Журнал подозрительных сообщений:</b>\n\n"
-    for username, msg_text, reason, ts in rows:
-        dt = datetime.fromtimestamp(ts).strftime('%d.%m %H:%M')
-        short_text = msg_text[:50] + "..." if len(msg_text) > 50 else msg_text
-        text += f"• <b>{dt}</b> | {username}\n  Текст: <i>{short_text}</i>\n  Причина: {reason}\n\n"
-    await message.answer(text, parse_mode="HTML")
-
-# --- ОБЫЧНЫЕ КОМАНДЫ ---
+# --- КОМАНДЫ ---
 @dp.message(Command("start"))
-async def start(message: Message):
-    await message.answer("Привет! Я умный модератор 1.6.1. Добавь меня в группу и дай права администратора.")
+async def start(message: Message): await message.answer("Привет! Я модератор с GigaChat (v3.0).")
 
-@dp.message(Command("help"))
-async def help_cmd(message: Message):
-    text = (
-        "🤖 <b>Помощь по боту:</b>\n\n"
-        "🔹 /rules — посмотреть правила чата\n"
-        "🔹 /appeal — подать апелляцию на бан\n"
-        "🔹 /stats — статистика нарушений (для админов)\n"
-        "🔹 /links — последние ссылки (для админов)\n"
-        "🔹 /logs — журнал подозрительных сообщений (для админов)\n\n"
-        "⚙️ <b>Автоматическая защита:</b>\n"
-        "Бот сам удаляет мат, рекламу, спам и ссылки."
-    )
+@dp.message(Command("rules"))
+async def rules(message: Message):
+    text = "🗓 <b>ПРАВИЛА ЧАТА</b>\n\n1️⃣ Без оскорблений — мут 30 минут.\n2️⃣ Без 18+ — бан.\n3️⃣ Пропаганда насилия — бан навсегда.\n4️⃣ Без рекламы — мут 2 часа.\n5️⃣ Без спама — мут 1 час.\n6️⃣ Слив данных — бан.\n7️⃣ Дезинформация — варн.\n8️⃣ Маты в меру (до 3 раз за 5 минут) — мут 15 минут."
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("appeal"))
 async def cmd_appeal(message: Message):
-    text = (
-        "⚖️ <b>Апелляция на наказание</b>\n\n"
-        "Если вы считаете, что получили мут или бан несправедливо, напишите создателю бота.\n\n"
-        "👤 <b>Создатель:</b> <a href='tg://openmessage?user_id=7204226085'>Написать создателю</a>"
-    )
+    text = "⚖️ <b>Апелляция</b>\n\nНапишите создателю: <a href='tg://openmessage?user_id=7204226085'>Написать</a>"
     await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
 
-@dp.message(Command("rules"))
-async def rules(message: Message):
-    text = (
-        "🗓 <b>ПРАВИЛА ЧАТА</b>\n\n"
-        "1️⃣ Без оскорблений — мут 30 минут.\n"
-        "2️⃣ Без 18+ контента — бан.\n"
-        "3️⃣ Пропаганда насилия и расчленёнки — бан навсегда.\n"
-        "4️⃣ Без рекламы — мут 2 часа, далее варн.\n"
-        "5️⃣ Без спама (больше 5 сообщений) — мут 1 час, далее варн.\n"
-        "6️⃣ Слив личных данных — бан навсегда.\n"
-        "7️⃣ Дезинформация и запутывание других людей — варн.\n"
-        "8️⃣ Маты можно, но в меру (не больше 3 раз за 5 минут) — мут 15 минут.\n\n"
-        "🚫 <b>ОБХОД БАНА</b>\n"
-        "• Создание нового аккаунта после блокировки с использованием того же номера телефона расценивается как попытка обхода блокировки. В таком случае новый аккаунт также будет заблокирован.\n\n"
-        "⚠️ <b>ОТВЕТСТВЕННОСТЬ</b>\n"
-        "• Незнание правил не освобождает от ответственности."
-    )
-    await message.answer(text, parse_mode="HTML")
+@dp.message(Command("ban"))
+async def cmd_ban(message: Message):
+    if not await is_admin(message.chat.id, message.from_user.id): return
+    if not message.reply_to_message: return await message.reply("⚠️ Ответь на сообщение нарушителя.")
+    await apply_punishment(message.chat.id, message.reply_to_message.from_user, "ban", None, "Ручной бан", message.reply_to_message)
+
+@dp.message(Command("mute"))
+async def cmd_mute(message: Message):
+    if not await is_admin(message.chat.id, message.from_user.id): return
+    if not message.reply_to_message: return await message.reply("⚠️ Ответь на сообщение нарушителя.")
+    await apply_punishment(message.chat.id, message.reply_to_message.from_user, "mute", 60, "Ручной мут", message.reply_to_message)
 
 # --- ГЛАВНЫЙ ОБРАБОТЧИК ---
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
@@ -262,87 +214,72 @@ async def moderate(message: Message):
     user = message.from_user
     text = message.text or message.caption or ""
     norm_text = normalize(text)
-    
+    now = time.time()
     is_reply_to_admin = False
     if message.reply_to_message and message.reply_to_message.from_user:
         is_reply_to_admin = await is_admin(message.chat.id, message.reply_to_message.from_user.id)
 
-    now = time.time()
-
-    # --- АНТИФЛУД ---
+    # 1. ФЛУД
     dq = flood_history[user.id]
     while dq and now - dq[0][0] > FLOOD_WINDOW: dq.popleft()
     dq.append((now, message.message_id))
-    
     if len(dq) > FLOOD_MAX:
-        msg_ids = [x[1] for x in dq]
-        dq.clear()
-        await apply_punishment(message.chat.id, user, "mute", 60, "флуд", message, msgs_to_delete=msg_ids)
-        return
+        msg_ids = [x[1] for x in dq]; dq.clear()
+        return await apply_punishment(message.chat.id, user, "mute", 60, "флуд", message, msgs_to_delete=msg_ids)
 
-    # --- АНТИСПАМ (ПОВТОРЫ ТЕКСТА) ---
+    # 2. ПОВТОРЫ
     if text and len(text) > 3:
         rdq = repeat_history[user.id]
         while rdq and now - rdq[0][0] > 60: rdq.popleft() 
         rdq.append((now, text.lower().strip()))
-        repeats = sum(1 for _, t in rdq if t == text.lower().strip())
-        if repeats > 1: 
-            await apply_punishment(message.chat.id, user, "mute", 30, "спам (повтор текста)", message)
-            return
+        if sum(1 for _, t in rdq if t == text.lower().strip()) > 1: 
+            return await apply_punishment(message.chat.id, user, "mute", 30, "спам (повтор)", message)
 
-    # --- ПРОВЕРКИ ТЕКСТА ---
+    # 3. ДАННЫЕ
     if PHONE_PATTERN.search(text) or CARD_PATTERN.search(text):
-        if not is_reply_to_admin:
-            await apply_punishment(message.chat.id, user, "mute", 30, "слив личных данных", message, text=text)
-            return
+        if not is_reply_to_admin: return await apply_punishment(message.chat.id, user, "mute", 30, "слив данных", message, text=text)
 
+    # 4. ССЫЛКИ
     urls = re.findall(r"(https?://\S+|t\.me/\S+)", text, re.I)
     if urls:
-        for u in urls:
-            cur.execute("INSERT INTO links VALUES (?,?,?,?)", (user.id, message.chat.id, u, now))
+        for u in urls: cur.execute("INSERT INTO links VALUES (?,?,?,?)", (user.id, message.chat.id, u, now))
         conn.commit()
         if not is_reply_to_admin:
-            await apply_punishment(message.chat.id, user, "mute", 120, "отправка ссылок", message, text=text)
-            return
+            has_bad = any(not any(safe in urlparse(u).netloc.lower() for safe in SAFE_DOMAINS) for u in urls if urlparse(u).netloc)
+            if has_bad: return await apply_punishment(message.chat.id, user, "mute", 120, "ссылки", message, text=text)
 
-    if any(w in norm_text for w in WHITELIST): pass
-    else:
-        if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_INSULT):
-            await apply_punishment(message.chat.id, user, "mute", 30, "оскорбления", message, text=text); return
-        if any(re.search(rf'\b{w}\b', norm_text) for w in BAD_WORDS_PORN):
-            await apply_punishment(message.chat.id, user, "ban", None, "18+ контент", message, text=text); return
-        if any(re.search(rf'\b{w}', norm_text) for w in BAD_WORDS_SPAM):
-            await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message, text=text); return
-        if not is_reply_to_admin:
-            has_mat = any(re.search(rf'\b{w}', norm_text) for w in BAD_WORDS_MAT)
-            if has_mat:
-                mdq = mat_history[user.id]
-                while mdq and now - mdq[0] > MAT_WINDOW: mdq.popleft()
-                mdq.append(now)
-                if len(mdq) > MAT_MAX:
-                    mdq.clear() 
-                    await apply_punishment(message.chat.id, user, "mute", 15, "превышение лимита матов", message, text=text)
-                    return
-
-    # --- СПАМ МЕДИА (ТОЛЬКО СТИКЕРЫ И ГИФКИ!) ---
-    media_id = None
-    # Убрали проверку message.photo, теперь бот не трогает картинки
-    if message.sticker: media_id = f"s:{message.sticker.file_unique_id}"
-    elif message.animation: media_id = f"a:{message.animation.file_unique_id}"
+    # 5. ЖЕСТКИЕ СЛОВА
+    if smart_search(norm_text, BAD_WORDS_INSULT): return await apply_punishment(message.chat.id, user, "mute", 30, "оскорбления", message, text=text)
+    if smart_search(norm_text, BAD_WORDS_PORN): return await apply_punishment(message.chat.id, user, "ban", None, "18+", message, text=text)
+    if smart_search(norm_text, BAD_WORDS_SPAM): return await apply_punishment(message.chat.id, user, "mute", 120, "реклама", message, text=text)
     
+    if not is_reply_to_admin and smart_search(norm_text, BAD_WORDS_MAT):
+        mdq = mat_history[user.id]
+        while mdq and now - mdq[0] > MAT_WINDOW: mdq.popleft()
+        mdq.append(now)
+        if len(mdq) > MAT_MAX:
+            mdq.clear() 
+            return await apply_punishment(message.chat.id, user, "mute", 15, "лимит матов", message, text=text)
+
+    # 6. ИИ (GigaChat)
+    if text and len(text) > 10 and not is_reply_to_admin:
+        ai_violation, ai_reason = await check_ai(text)
+        if ai_violation:
+            return await apply_punishment(message.chat.id, user, "mute", 60, ai_reason, message, text=text)
+
+    # 7. МЕДИА
+    media_id = f"s:{message.sticker.file_unique_id}" if message.sticker else (f"a:{message.animation.file_unique_id}" if message.animation else None)
     if media_id:
         mdq = media_history[user.id]
         while mdq and now - mdq[0][0] > MEDIA_WINDOW: mdq.popleft()
         mdq.append((now, media_id, message.message_id))
         ids = [x[1] for x in mdq]
         if ids.count(media_id) > MEDIA_MAX_SAME or len(ids) > MEDIA_MAX_TOTAL:
-            msg_ids = [x[2] for x in mdq]
-            mdq.clear()
-            await apply_punishment(message.chat.id, user, "mute", 60, "спам стикерами/гифками", message, msgs_to_delete=msg_ids)
-            return
+            msg_ids = [x[2] for x in mdq]; mdq.clear()
+            return await apply_punishment(message.chat.id, user, "mute", 60, "спам медиа", message, msgs_to_delete=msg_ids)
 
 async def main():
-    print("Бот-модератор v1.6.1 запущен!")
+    print("Бот-модератор v3.0 (GigaChat) запущен!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
